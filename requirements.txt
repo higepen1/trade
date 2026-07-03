@@ -1,0 +1,12 @@
+# Easy Trend Bot v2 実行に必要なパッケージ
+# launchd実行環境(pyenv 3.11.8)と対話シェル環境の両方に導入すること:
+#   /Users/hanamizuki/.pyenv/versions/3.11.8/bin/python3 -m pip install -r requirements.txt
+#   python3 -m pip install -r requirements.txt
+pandas
+yfinance
+certifi
+# 日本の祝日判定に必須。未導入だと祝日が営業日扱いになり、
+# データ鮮度チェックが祝日に偽のデータ異常通知を出す。
+jpholiday
+# テスト実行用
+pytest

@@ -1,0 +1,304 @@
+//@version=6
+indicator("NISA現物スイング 20営業日 +10%狙い", overlay=true, max_labels_count=500)
+
+// このインジケーターは自動売買用ではありません。
+// NISA現物株の20営業日スイング投資で、+10%以上を狙うための監視補助ツールです。
+// Eサインは買い命令ではなく、買い検討開始サインです。
+// 実際の購入前に、決算日、業績、出来高、指数地合い、流動性、損切り幅を確認してください。
+// 低流動性銘柄や決算直前の売買には注意してください。
+
+// ===== 入力 =====
+groupSignal = "1. 候補スコア"
+rsiLength = input.int(14, "RSI期間", minval=2, group=groupSignal)
+rsiOversold = input.float(35.0, "RSI売られすぎ判定", minval=0, maxval=100, group=groupSignal)
+bbLength = input.int(20, "BB期間", minval=2, group=groupSignal)
+bbMult = input.float(2.0, "BB標準偏差", minval=0.1, group=groupSignal)
+volLength = input.int(20, "出来高平均期間", minval=2, group=groupSignal)
+volMultiplier = input.float(1.3, "出来高急増倍率", minval=0.1, group=groupSignal)
+pivotLen = input.int(5, "DIVピボット左右本数", minval=1, group=groupSignal)
+divValidBars = input.int(10, "DIV有効本数", minval=0, group=groupSignal)
+minScore = input.int(3, "買い候補の最低スコア", minval=1, maxval=7, group=groupSignal)
+strongScore = input.int(4, "強い買い候補の最低スコア", minval=1, maxval=7, group=groupSignal)
+
+groupTrend = "2. 中期トレンド"
+maShortLength = input.int(5, "短期MA期間", minval=1, group=groupTrend)
+maMiddleLength = input.int(25, "中期MA期間", minval=2, group=groupTrend)
+maLongLength = input.int(75, "長期MA期間", minval=2, group=groupTrend)
+maSlopeLookback = input.int(5, "中期MA傾き確認期間", minval=1, group=groupTrend)
+nearMiddlePercent = input.float(3.0, "中期MA接近許容幅％", minval=0.1, group=groupTrend)
+maxBelowLongPercent = input.float(8.0, "長期MA下方乖離の許容幅％", minval=0.0, group=groupTrend)
+
+groupWeekly = "3. 週足フィルター"
+weeklyMaLength = input.int(26, "週足MA期間", minval=2, group=groupWeekly)
+weeklyRsiFloor = input.float(40.0, "週足RSI下限", minval=0, maxval=100, group=groupWeekly)
+weeklyStrict = input.bool(false, "厳格判定: MAとRSIを両方満たす", group=groupWeekly)
+
+groupEntry = "4. エントリー"
+entryValidBars = input.int(20, "セットアップ有効日数", minval=1, group=groupEntry)
+// Python側のE強バックテストは、E待機中の候補足安値割れでセットアップを失効させません。
+invalidateOnSetupLow = input.bool(false, "候補足の安値割れで失効", group=groupEntry)
+resistanceLookback = input.int(60, "上値抵抗確認期間", minval=5, group=groupEntry)
+requiredUpsidePercent = input.float(10.0, "必要上値余地％", minval=0.1, group=groupEntry)
+maxRiskPercent = input.float(8.0, "最大許容リスク幅％", minval=0.1, group=groupEntry)
+
+groupRisk = "5. 売却目安"
+atrLength = input.int(14, "ATR期間", minval=1, group=groupRisk)
+atrStopMult = input.float(2.0, "損切りATR倍率", minval=0.1, group=groupRisk)
+targetMode = input.string("10%目標", "利確方式", options=["10%目標", "リスクリワード"], group=groupRisk)
+targetGainPercent = input.float(10.0, "目標利益率％", minval=1.0, group=groupRisk)
+riskReward = input.float(2.0, "利確リスクリワード", minval=0.1, group=groupRisk)
+trendExitRsi = input.float(45.0, "トレンド悪化RSI", minval=0, maxval=100, group=groupRisk)
+holdingLimitBars = input.int(20, "保有期限目安 営業日", minval=5, group=groupRisk)
+
+groupDisplay = "6. 表示"
+showDashboard = input.bool(true, "ダッシュボード表示", group=groupDisplay)
+
+// 設定値の「本数」を営業日として扱うため、日足専用にします。
+if not timeframe.isdaily
+    runtime.error("このインジケーターは日足専用です。チャートを日足に変更してください。")
+
+confirmed = barstate.isconfirmed
+
+// ===== 日足の反転条件 =====
+rsiValue = ta.rsi(close, rsiLength)
+bbBasis = ta.sma(close, bbLength)
+bbDev = bbMult * ta.stdev(close, bbLength)
+bbUpper = bbBasis + bbDev
+bbLower = bbBasis - bbDev
+atrValue = ta.atr(atrLength)
+
+// 当日の出来高を平均値へ混ぜず、前日までの平均と比較します。
+volAvgPrevious = ta.sma(volume, volLength)[1]
+volumeSpike = volume > volAvgPrevious * volMultiplier
+bbReEntry = close[1] < bbLower[1] and close > bbLower
+rsiRecovery = rsiValue < rsiOversold and rsiValue > rsiValue[1]
+
+// ===== 強気ダイバージェンス =====
+pricePivotLow = ta.pivotlow(low, pivotLen, pivotLen)
+var float previousPriceLow = na
+var float lastPriceLow = na
+var float previousRsiLow = na
+var float lastRsiLow = na
+bool bullDivSignal = false
+
+if confirmed and not na(pricePivotLow)
+    previousPriceLow := lastPriceLow
+    lastPriceLow := pricePivotLow
+    previousRsiLow := lastRsiLow
+    lastRsiLow := rsiValue[pivotLen]
+    bullDivSignal := not na(previousPriceLow) and not na(previousRsiLow) and lastPriceLow < previousPriceLow and lastRsiLow > previousRsiLow
+
+barsSinceDiv = ta.barssince(bullDivSignal)
+bullDivRecent = not na(barsSinceDiv) and barsSinceDiv <= divValidBars
+
+// ===== 中期トレンド回復 =====
+maShort = ta.sma(close, maShortLength)
+maMiddle = ta.sma(close, maMiddleLength)
+maLong = ta.sma(close, maLongLength)
+maMiddleSlopeUp = maMiddle > maMiddle[maSlopeLookback]
+closeAboveMiddle = close > maMiddle
+closeNearMiddle = close >= maMiddle * (1 - nearMiddlePercent / 100)
+middleBounce = closeNearMiddle and close > close[1] and close > open
+notFarBelowLong = close >= maLong * (1 - maxBelowLongPercent / 100)
+middleTrendRecovery = (closeAboveMiddle or middleBounce) and maMiddleSlopeUp and notFarBelowLong
+
+// ===== 確定済み週足フィルター =====
+// 進行中の週足を参照せず、前週の確定値だけを使用してrepaintを避けます。
+weeklyClose = request.security(syminfo.tickerid, "W", close[1], lookahead=barmerge.lookahead_on)
+weeklyMa = request.security(syminfo.tickerid, "W", ta.sma(close, weeklyMaLength)[1], lookahead=barmerge.lookahead_on)
+weeklyRsi = request.security(syminfo.tickerid, "W", ta.rsi(close, rsiLength)[1], lookahead=barmerge.lookahead_on)
+weeklyAboveMa = weeklyClose > weeklyMa
+weeklyRsiOk = weeklyRsi > weeklyRsiFloor
+weeklyOk = weeklyStrict ? weeklyAboveMa and weeklyRsiOk : weeklyAboveMa or weeklyRsiOk
+
+// ===== 上値余地 =====
+// 現在足を含めず、前日までの高値を上値抵抗の目安にします。
+resistanceHigh = ta.highest(high[1], resistanceLookback)
+upsidePercent = (resistanceHigh - close) / close * 100
+hasUpside = upsidePercent >= requiredUpsidePercent
+
+// ===== 候補スコア: 7点満点 =====
+// 候補抽出は緩めにし、正式Eでは週足、上値余地、リスク幅を必須確認します。
+effectiveStrongScore = math.max(strongScore, minScore)
+int score = 0
+score += rsiRecovery ? 1 : 0
+score += bbReEntry ? 1 : 0
+score += bullDivRecent ? 1 : 0
+score += volumeSpike ? 1 : 0
+score += weeklyOk ? 1 : 0
+score += middleTrendRecovery ? 1 : 0
+score += hasUpside ? 1 : 0
+
+buyCandidate = confirmed and score >= minScore
+strongBuyCandidate = confirmed and score >= effectiveStrongScore
+excellentBuyCandidate = confirmed and score == 7
+newBuyCandidate = buyCandidate and not buyCandidate[1]
+newStrongBuyCandidate = strongBuyCandidate and not strongBuyCandidate[1]
+newExcellentBuyCandidate = excellentBuyCandidate and not excellentBuyCandidate[1]
+candidateTrigger = newBuyCandidate or newStrongBuyCandidate or newExcellentBuyCandidate
+
+// ===== セットアップ管理 =====
+var float setupHigh = na
+var float setupLow = na
+var int setupBarIndex = na
+var bool setupActive = false
+var bool riskSkipShown = false
+var bool qualityWarningShown = false
+
+// ===== 仮想ポジションと売却目安 =====
+var bool positionActive = false
+var float entryPrice = na
+var float stopPrice = na
+var float targetPrice = na
+var int positionEntryBarIndex = na
+var bool holdingLimitShown = false
+
+if candidateTrigger and not setupActive and not positionActive
+    setupHigh := high
+    setupLow := low
+    setupBarIndex := bar_index
+    setupActive := true
+    riskSkipShown := false
+    qualityWarningShown := false
+
+setupExpired = setupActive and bar_index - setupBarIndex > entryValidBars
+setupBroken = setupActive and invalidateOnSetupLow and confirmed and close < setupLow
+
+if setupExpired or setupBroken
+    setupActive := false
+    setupHigh := na
+    setupLow := na
+    setupBarIndex := na
+    riskSkipShown := false
+    qualityWarningShown := false
+
+// ===== 正式E判定 =====
+// Python側のE強バックテスト条件と合わせるため、
+// Eは「候補足高値を日足終値で突破」した場合だけ表示します。
+// 25日線回復や直近戻り高値突破ではEを出しません。
+breakoutSetupHigh = setupActive and close > setupHigh
+entryTrigger = confirmed and setupActive and bar_index > setupBarIndex and breakoutSetupHigh
+
+proposedStopPrice = setupActive ? math.min(setupLow, close - atrValue * atrStopMult) : na
+proposedRiskPercent = setupActive ? (close - proposedStopPrice) / close * 100 : na
+entryScoreOk = score >= effectiveStrongScore or (score >= minScore and middleTrendRecovery)
+entryQualityOk = weeklyOk and hasUpside and entryScoreOk
+entryRiskOk = proposedRiskPercent <= maxRiskPercent
+// Python側のE強バックテストと一致させるため、Eは候補足高値突破だけで表示します。
+// 品質条件やリスク幅はEを消す条件にせず、別ラベルで注意喚起します。
+entrySignal = entryTrigger
+riskSkipSignal = entryTrigger and not entryRiskOk and not riskSkipShown
+qualityWarningSignal = entryTrigger and not entryQualityOk and not qualityWarningShown
+
+if riskSkipSignal
+    riskSkipShown := true
+
+if qualityWarningSignal
+    qualityWarningShown := true
+
+// Eは正式な買い検討サインですが、自動売買の買い指示ではありません。
+// 実際の購入前に、決算日、業績、出来高、指数地合い、流動性、損切り幅を確認してください。
+if entrySignal
+    entryPrice := close
+    stopPrice := proposedStopPrice
+    targetPrice := targetMode == "10%目標" ? entryPrice * (1 + targetGainPercent / 100) : entryPrice + (entryPrice - stopPrice) * riskReward
+    positionEntryBarIndex := bar_index
+    positionActive := true
+    holdingLimitShown := false
+    setupActive := false
+    setupHigh := na
+    setupLow := na
+    setupBarIndex := na
+    riskSkipShown := false
+    qualityWarningShown := false
+
+// ===== 仮想保有管理 =====
+holdingBars = positionActive ? bar_index - positionEntryBarIndex : 0
+remainingHoldingBars = positionActive ? math.max(holdingLimitBars - holdingBars, 0) : 0
+riskPercent = positionActive ? (entryPrice - stopPrice) / entryPrice * 100 : na
+targetPercent = positionActive ? (targetPrice - entryPrice) / entryPrice * 100 : na
+canExit = positionActive and bar_index > positionEntryBarIndex
+exitStop = confirmed and canExit and close < stopPrice
+exitTarget = confirmed and canExit and close >= targetPrice
+exitTrend = confirmed and canExit and not exitStop and not exitTarget and close < bbBasis and close < maShort and rsiValue < trendExitRsi
+holdingLimitSignal = confirmed and canExit and not holdingLimitShown and holdingBars >= holdingLimitBars and close < targetPrice
+exitSignal = exitStop or exitTarget or exitTrend
+
+if holdingLimitSignal
+    holdingLimitShown := true
+
+if exitSignal
+    positionActive := false
+    entryPrice := na
+    stopPrice := na
+    targetPrice := na
+    positionEntryBarIndex := na
+    holdingLimitShown := false
+
+// ===== チャート表示 =====
+plot(bbBasis, "BB中央線", color=color.gray)
+plot(bbUpper, "BB上限", color=color.new(color.gray, 60))
+plot(bbLower, "BB下限", color=color.new(color.gray, 60))
+plot(maShort, "短期MA", color=color.orange)
+plot(maMiddle, "25日線", color=color.blue, linewidth=2)
+plot(maLong, "75日線", color=color.purple, linewidth=2)
+plot(setupActive ? setupHigh : na, "E基準 候補足高値", color=color.yellow, linewidth=2)
+plot(positionActive ? stopPrice : na, "損切り目安", color=color.red, linewidth=2, style=plot.style_linebr)
+plot(positionActive ? targetPrice : na, "利確目標", color=color.aqua, linewidth=2, style=plot.style_linebr)
+
+plotshape(bullDivSignal, "DIV", location=location.belowbar, color=color.blue, style=shape.triangleup, text="DIV", size=size.tiny)
+plotshape(newBuyCandidate and not newStrongBuyCandidate, "買い候補", location=location.belowbar, color=color.green, style=shape.labelup, text="買", size=size.tiny)
+plotshape(newStrongBuyCandidate and not newExcellentBuyCandidate, "強い買い候補", location=location.belowbar, color=color.lime, style=shape.labelup, text="強", size=size.tiny)
+plotshape(newExcellentBuyCandidate, "かなり強い候補", location=location.belowbar, color=color.aqua, style=shape.labelup, text="強+", size=size.tiny)
+plotshape(entrySignal, "ENTRY", location=location.abovebar, color=color.yellow, style=shape.labeldown, text="E", size=size.small)
+plotshape(riskSkipSignal, "リスク大", location=location.abovebar, color=color.orange, style=shape.labeldown, text="リスク大", size=size.tiny)
+plotshape(qualityWarningSignal, "品質注意", location=location.abovebar, color=color.orange, style=shape.labeldown, text="品質注意", size=size.tiny)
+plotshape(exitStop, "損切り", location=location.abovebar, color=color.red, style=shape.labeldown, text="損切", size=size.tiny)
+plotshape(exitTarget, "利確", location=location.abovebar, color=color.aqua, style=shape.labeldown, text="利確", size=size.tiny)
+plotshape(exitTrend, "手仕舞い検討", location=location.abovebar, color=color.orange, style=shape.labeldown, text="退出", size=size.tiny)
+plotshape(holdingLimitSignal, "期限見直し", location=location.abovebar, color=color.fuchsia, style=shape.labeldown, text="期限", size=size.tiny)
+
+// ===== ダッシュボード =====
+var table dashboard = table.new(position.top_right, 2, 14, bgcolor=color.new(color.black, 15), frame_color=color.gray, frame_width=1)
+if barstate.islast and showDashboard
+    table.cell(dashboard, 0, 0, "候補スコア", text_color=color.white)
+    table.cell(dashboard, 1, 0, str.tostring(score) + " / 7", text_color=score >= effectiveStrongScore ? color.lime : color.white)
+    table.cell(dashboard, 0, 1, "週足", text_color=color.white)
+    table.cell(dashboard, 1, 1, weeklyOk ? "OK" : "NG", text_color=weeklyOk ? color.lime : color.red)
+    table.cell(dashboard, 0, 2, "中期回復", text_color=color.white)
+    table.cell(dashboard, 1, 2, middleTrendRecovery ? "OK" : "NG", text_color=middleTrendRecovery ? color.lime : color.red)
+    table.cell(dashboard, 0, 3, "上値余地", text_color=color.white)
+    table.cell(dashboard, 1, 3, str.tostring(upsidePercent, "#.##") + "%", text_color=hasUpside ? color.lime : color.red)
+    table.cell(dashboard, 0, 4, "セットアップ", text_color=color.white)
+    table.cell(dashboard, 1, 4, setupActive ? "監視中" : "-", text_color=setupActive ? color.yellow : color.white)
+    table.cell(dashboard, 0, 5, "仮想保有", text_color=color.white)
+    table.cell(dashboard, 1, 5, positionActive ? "保有中" : "-", text_color=positionActive ? color.aqua : color.white)
+    table.cell(dashboard, 0, 6, "エントリー価格", text_color=color.white)
+    table.cell(dashboard, 1, 6, positionActive ? str.tostring(entryPrice, format.mintick) : "-", text_color=positionActive ? color.aqua : color.white)
+    table.cell(dashboard, 0, 7, "損切り価格", text_color=color.white)
+    table.cell(dashboard, 1, 7, positionActive ? str.tostring(stopPrice, format.mintick) : "-", text_color=positionActive ? color.red : color.white)
+    table.cell(dashboard, 0, 8, "利確目標", text_color=color.white)
+    table.cell(dashboard, 1, 8, positionActive ? str.tostring(targetPrice, format.mintick) : "-", text_color=positionActive ? color.aqua : color.white)
+    table.cell(dashboard, 0, 9, "リスク幅", text_color=color.white)
+    table.cell(dashboard, 1, 9, positionActive ? str.tostring(riskPercent, "#.##") + "%" : "-", text_color=positionActive ? color.yellow : color.white)
+    table.cell(dashboard, 0, 10, "目標上昇率", text_color=color.white)
+    table.cell(dashboard, 1, 10, positionActive ? str.tostring(targetPercent, "#.##") + "%" : targetMode == "10%目標" ? str.tostring(targetGainPercent, "#.##") + "%" : "RR " + str.tostring(riskReward, "#.##"), text_color=color.white)
+    table.cell(dashboard, 0, 11, "経過営業日", text_color=color.white)
+    table.cell(dashboard, 1, 11, positionActive ? str.tostring(holdingBars) + "日" : "-", text_color=color.white)
+    table.cell(dashboard, 0, 12, "残り営業日", text_color=color.white)
+    table.cell(dashboard, 1, 12, positionActive ? str.tostring(remainingHoldingBars) + "日" : "-", text_color=positionActive and remainingHoldingBars == 0 ? color.fuchsia : color.white)
+    table.cell(dashboard, 0, 13, "用途", text_color=color.white)
+    table.cell(dashboard, 1, 13, "日足・足確定", text_color=color.white)
+if barstate.islast and not showDashboard
+    table.clear(dashboard, 0, 0, 1, 13)
+
+// ===== アラート =====
+alertcondition(newBuyCandidate and not newStrongBuyCandidate, "NISA 買い候補", "NISA買い候補: 反転または下げ止まり条件が成立。監視を開始してください。")
+alertcondition(newStrongBuyCandidate, "NISA 強い買い候補", "NISA強い買い候補: 複数条件が成立。20営業日のスイング候補として監視してください。")
+alertcondition(entrySignal, "NISA ENTRY", "NISA ENTRY: 買い候補後に候補足高値を日足終値で突破。正式な買い検討サインです。自動売買指示ではありません。決算日、業績、出来高、指数地合い、損切り幅を確認してください。")
+alertcondition(riskSkipSignal, "NISA リスク大", "NISAリスク大: Eが発生しましたが、損切り幅が最大許容値を超えています。購入前にリスク幅を確認してください。")
+alertcondition(qualityWarningSignal, "NISA 品質注意", "NISA品質注意: Eが発生しましたが、週足、上値余地、または候補スコアの確認が必要です。購入前にダッシュボードを確認してください。")
+alertcondition(exitStop, "NISA 損切り目安", "NISA損切り目安: 終値が損切りラインを割りました。")
+alertcondition(exitTarget, "NISA 利確目安", "NISA利確目安: 目標利益率に到達しました。")
+alertcondition(exitTrend, "NISA 手仕舞い検討", "NISA手仕舞い検討: 短期トレンドが悪化しました。")
+alertcondition(holdingLimitSignal, "NISA 期限見直し", "NISA期限見直し: 保有期限目安を超過しました。継続、利確、撤退を見直してください。")
