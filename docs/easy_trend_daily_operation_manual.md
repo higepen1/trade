@@ -361,3 +361,16 @@ output/forward_tracking_summary_YYYY-MM-DD.md
 - DANGERでは買わない
 - AGG BUYだけ実弾検討
 - 100株固定は禁止
+
+## 11. 週次バックアップ(週1回、任意の日)
+
+フォワードログはTier判定の唯一の根拠であり再生成できないため、週1回コミット・pushします。
+
+```bash
+cd /Users/hanamizuki/Projects/trade
+git add data/forward_tracking/forward_log.csv
+git commit -m "forward_log weekly backup"
+git push
+```
+
+コード変更をした週は、コード変更のコミットと分けてコミットしてください。

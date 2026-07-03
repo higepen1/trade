@@ -1,7 +1,10 @@
 __pycache__/
 .pytest_cache/
 /.env
-/data/
+/data/*
+!/data/forward_tracking/
+/data/forward_tracking/*
+!/data/forward_tracking/forward_log.csv
 /logs/
 /output/
 /archive/**/output/
